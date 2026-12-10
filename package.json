@@ -1,0 +1,21 @@
+{
+  "name": "notificationservice",
+  "version": "1.0.0",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "lint": "standard",
+    "start:api" : "node --env-file=.env src/api/index.js",
+    "start:worker" : "node --env-file=.env src/workers/index.js",
+    "dev" :"node --watch --env-file=.env src/api/index.js",
+    "infra:up" : "docker compose up -d",
+    "infra:down" : "docker compose down"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "devDependencies": {
+    "standard": "^17.1.2"
+  }
+}
