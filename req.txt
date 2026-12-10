@@ -1,458 +1,830 @@
 NOTIFICATION SERVICE - REQUIREMENTS (PHASE BY PHASE)
 ====================================================
+What we are building:
+  ONE notification service for our whole house of apps (tarot99, crafto, tiptop, ...).
+  Any app registers itself once, gets an API key, and sends push / SMS / WhatsApp / email
+  through this service. Each app's data, credentials, templates and limits stay separate
+  (multi-tenant). Apps never talk to FCM / SMS vendors directly any more.
+
 Reference design: tarot99 backend (/Users/primetrace/Downloads/WORK/tarrot99-backend)
 Stack: Node.js 20 (ESM) + Fastify + MySQL (Sequelize) + Redis + AWS SQS + Firebase (FCM)
-Starting point: empty folder. Build one phase at a time. Do not start the next phase
-until every "DONE WHEN" line of the current phase is true.
+Repo: https://github.com/ayush121314/notification_service
+
+HOW TO USE THIS FILE
+- 1 phase = 1 sitting (about 2-4 hours).
+- Do not start the next phase until every "DONE WHEN" line of the current phase is true.
+- After each phase: ask for review -> fix -> git commit "phase-N: <name>" -> git push.
+- Entry files (already created in Phase 0):
+    src/api/index.js      -> API server      (npm run dev / npm run start:api)
+    src/workers/index.js  -> worker process  (npm run start:worker)
+
+MULTI-TENANT RULES (apply to EVERY phase from Phase 8 on)
+- A tenant = one app (tarot99, crafto, ...). Every row that belongs to an app has app_id.
+- A user is identified by (app_id, user_id). user_id is the app's OWN user id;
+  user 42 in tarot99 and user 42 in crafto are different people.
+- Every request from an app carries its API key -> the service finds the app -> every
+  query is filtered by that app_id. An app can NEVER read or send for another app.
+- Each app has its own channel credentials (its own Firebase project, its own SMS/WA vendor).
+- Each app has its own limits (rate limit, frequency cap) so one app's big campaign
+  cannot slow down the others.
+- Every log line and every Redis key includes the app.
+
+DATA OWNERSHIP (we are a notification COMPANY, apps are our customers -
+like OneSignal / Novu / Knock)
+- This service has its OWN database only. It NEVER connects to tarot99 / crafto / tiptop
+  databases and never gets their DB credentials.
+- Everything we need, the app SENDS to us through our API:
+    device tokens -> app calls POST /v1/devices on login / token refresh
+    who to notify -> app sends userIds (single send, or campaign chunks)
+    what to say   -> template stored with us once; app sends templateKey + variables
+    user choices  -> app calls PUT /v1/users/:userId/preferences
+- The COHORT ("dormant users", "paid users") is decided by the app from its own data.
+  The app computes the list and sends the userIds to us in chunks.
+- We store only what notifications need: tokens, preferences, templates, delivery history.
+  No names / emails / phones stored permanently; per-user variables live only inside
+  the notification row's payload.
+
+STANDARD FLOW
+  A. Setup (rare)
+     1. Register app       our team -> POST /v1/admin/apps                 -> app + API key
+     2. Add credentials    our team -> PUT  /v1/admin/apps/:id/credentials/push (encrypted)
+     3. Create templates   app      -> POST /v1/templates  ("order_shipped" hi / en)
+  B. Keep user data in sync (whenever it changes)
+     4. Device token       app -> POST  /v1/devices          (login / token refresh)
+     5. Logout             app -> PATCH /v1/devices/:id { loggedOut: true }
+     6. Preferences        app -> PUT   /v1/users/:userId/preferences
+  C. Send (every time)
+     7. Trigger
+        single / event  app -> POST /v1/notifications          { users[], templateKey, ... }
+        bulk / cohort   app -> POST /v1/campaigns/:name/run    one call per CHUNK (<= 1000 users)
+     8. API (fast, 202): auth -> validate -> transform -> idempotency -> pipeline (opt-out, cap)
+                         -> ONE transaction: notification rows + outbox rows -> 202
+     9. Relay:           outbox -> SQS (one queue per channel)
+    10. Worker (many):   lock -> status check -> app rate limit -> pipeline again (quiet hours)
+                         -> circuit breaker -> recipients + render -> provider (app's credentials)
+    11. Result:          sent | temporary error -> retry with backoff | permanent -> failed
+                         | too many fails -> DLQ
+    12. Feedback:        event -> metrics + webhook to app; app -> GET status / history
+  Rule: APP owns WHO + WHEN + DATA.  WE own HOW (tokens, templates, prefs, queue, retry,
+        limits, delivery, history).
+
+REQUEST SHAPE (same for single send and every campaign chunk)
+  {
+    templateKey: "daily_nudge",                           <- only the key, text is stored with us
+    commonVariables: { date: "10 Dec", offer: "50%" },    <- same for every user
+    users: [
+      { userId: 42, variables: { name: "Rahul" } },       <- per-user variables
+      { userId: 43, variables: { name: "Priya" } },
+      { userId: 44 }                                      <- only common variables
+    ],
+    channel, data?, deeplink?, priority?
+  }
+  - Final variables for a user = { ...commonVariables, ...user.variables } (user wins).
+  - AI / fully personalised text (tarot99 style): app sends { message: "..." } per user and
+    the template is just "{{message}}".
+
+PROGRESS
+  [x] Phase 0  - Project setup + Docker infra                    (done 10 Dec 2026, commit dddf99f)
+  [ ] Phase 1  - Config + logger
+  [ ] Phase 2  - Fastify server, /health, requestId, errors, shutdown
+  [ ] Phase 3  - Layers + classes + container (dependency injection)
+  [ ] Phase 4  - Validator + transformer flow
+  [ ] Phase 5  - MySQL connection (Sequelize)
+  [ ] Phase 6  - Tables (SQL files) + Sequelize models
+  [ ] Phase 7  - Repositories
+  [ ] Phase 8  - Apps (tenants) + API key auth
+  [ ] Phase 9  - Device API: register (upsert)
+  [ ] Phase 10 - Device API: update + list
+  [ ] Phase 11 - Templates API + render
+  [ ] Phase 12 - User preferences API
+  [ ] Phase 13 - Redis connection + key helper
+  [ ] Phase 14 - Pre-send pipeline (chain) + opt-out check
+  [ ] Phase 15 - Send API + transactional outbox
+  [ ] Phase 16 - Idempotency + frequency cap + cache
+  [ ] Phase 17 - SQS outbox relay
+  [ ] Phase 18 - Per-app credentials + Firebase + FCM adapter + message builder
+  [ ] Phase 19 - Providers (strategy) + registry (factory)
+  [ ] Phase 20 - Worker: basic end-to-end send
+  [ ] Phase 21 - Worker: reliability (lock, retry, DLQ, concurrency)
+  [ ] Phase 22 - Scaling: many workers, per-app rate limit, quiet hours
+  [ ] Phase 23 - Circuit breaker
+  [ ] Phase 24 - Campaigns (scheduled bulk, like tarot99 crons)
+  [ ] Phase 25 - Observability: events, deep health, DLQ re-drive, tests
+  [ ] Phase 26 - Dockerize the app
 
 DESIGN PATTERNS - built in from the start (no refactor later):
-  Repository ............ Phase 3/4   all DB access behind one class per table
-  Chain of Responsibility Phase 6/7/11 pre-send checks as a pipeline of small classes
-  Transactional Outbox .. Phase 6/8   DB row + outbox row in one transaction, relay -> SQS
-  Strategy .............. Phase 9     one provider class per channel, same send()
-  Factory / Registry .... Phase 9     getProvider(channel), no if/else on channel
-  Adapter ............... Phase 9     vendor request/response/errors -> our shape
-  Builder ............... Phase 9     message payload built step by step
-  Template Method ....... Phase 10    base worker fixes the send steps
-  Retry policy + backoff  Phase 10    one policy object, no magic numbers
-  Circuit Breaker ....... Phase 11    stop calling a dead provider
-  Fan-out ............... Phase 12    campaign -> per-user jobs -> per-device sends
-  Observer / Events ..... Phase 13    notification.sent/failed/skipped -> listeners
+  Dependency Injection .. Phase 3     classes get their dependencies via constructor
+  Repository ............ Phase 7     all DB access behind one class per table
+  Chain of Responsibility Phase 14/16/22  pre-send checks as a pipeline of small classes
+  Transactional Outbox .. Phase 15/17 DB row + outbox row in one transaction, relay -> SQS
+  Adapter ............... Phase 18    vendor request/response/errors -> our shape
+  Builder ............... Phase 18    message payload built step by step
+  Strategy .............. Phase 19    one provider class per channel, same send()
+  Factory / Registry .... Phase 19    getProvider(channel), no if/else on channel
+  Template Method ....... Phase 20    base worker fixes the send steps
+  Retry policy + backoff  Phase 21    one policy object, no magic numbers
+  Circuit Breaker ....... Phase 23    stop calling a dead provider
+  Fan-out ............... Phase 24    campaign -> per-user jobs -> per-device sends
+  Observer / Events ..... Phase 25    notification.sent/failed/skipped -> listeners
 Rule: use a pattern only where it removes real if/else or duplication.
 
 
-------------------------------------------------------------
-PHASE 0 - PROJECT SETUP
-------------------------------------------------------------
-Goal: an empty but properly set up Node project + local infra running in Docker.
+============================================================
+PHASE 0 - PROJECT SETUP + DOCKER INFRA            [x] DONE
+============================================================
+Done 10 Dec 2026, pushed to GitHub (commit dddf99f "phase-0-setup").
+What exists:
+- package.json: "type": "module"; scripts lint, dev, start:api, start:worker,
+  infra:up, infra:down. Linter: standard.
+- .env + .env.example (same keys), .gitignore (node_modules, .env, commands.log).
+- docker-compose.yml:
+    mysql:8      127.0.0.1:3307 -> 3306, named volume mysql_data, healthcheck
+    redis:7      127.0.0.1:6379, --requirepass from .env (AUTH on), healthcheck
+    localstack   127.0.0.1:4566, SERVICES=sqs, healthcheck
+- localstack/init/ready.d/create-queues.sh: creates notif-push-dlq, then notif-push
+  with RedrivePolicy (maxReceiveCount 3).
+- src/api/index.js and src/workers/index.js placeholders.
+Verified: all 3 containers healthy; Redis NOAUTH without password, PONG with it;
+MySQL app user login works; both queues exist with DLQ link; volume survives down/up;
+lint passes; both start scripts run.
+Small leftover: .env.example line "AWS_ACCESS_KEY_ID=test " has a trailing space.
+
+
+============================================================
+PHASE 1 - CONFIG + LOGGER
+============================================================
+Goal: one place for settings, one logger for the whole project.
 Requirements:
-- package.json with "type": "module" (use import/export, not require).
-- Scripts: "dev" (auto-restart on change), "start:api", "start:worker", "lint",
-  "infra:up" (docker compose up -d), "infra:down" (docker compose down).
-- .env file for local values, .env.example with every key (no real secrets), .gitignore
-  (node_modules, .env, commands.log).
-- Linter (standard / eslint) set up.
-- docker-compose.yml with 3 services (local only, no AWS account needed):
-    mysql      : image mysql:8, port 3306, database name + user + password from .env,
-                 named volume so data survives restart, healthcheck
-    redis      : image redis:7, port 6379, WITH PASSWORD (AUTH):
-                 start command: redis-server --requirepass ${REDIS_PASSWORD}
-                 password comes from .env, never written inside docker-compose.yml
-                 healthcheck: redis-cli -a $REDIS_PASSWORD ping
-    localstack : image localstack/localstack, port 4566, SERVICES=sqs
-                 (fake AWS SQS on your laptop)
-- A small init step that creates the SQS queues on LocalStack:
-    notif-push + notif-push-dlq (and later sms/whatsapp/email)
-  (e.g. a script run once after infra:up, or LocalStack init hook)
-- .env points the app at local infra:
-    DB_HOST=localhost,
-    REDIS_HOST=localhost, REDIS_PORT=6379, REDIS_PASSWORD=<any local password>,
-    SQS_ENDPOINT=http://localhost:4566, AWS_REGION=ap-south-1,
-    dummy AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (LocalStack accepts any value)
+- config/ folder, one file per area: server.js, db.js, redis.js, sqs.js (more later).
+  config/index.js re-exports them.
+- ONLY config/ reads process.env. No other file in the project touches process.env.
+- Numbers are converted (PORT, DB_PORT -> Number), booleans parsed ('true' -> true).
+- Required keys missing -> app stops at boot with a clear message naming the key.
+- Logger: one pino instance in src/utils/logger.js (JSON logs). Level from config
+  (LOG_LEVEL, default 'info'). Pretty output only in development (pino-pretty).
+- No console.log anywhere (replace the Phase 0 placeholders with logger.info).
+- Never log secrets (passwords, tokens, API keys).
 DONE WHEN:
-- npm install works, npm run lint passes on an empty project.
-- npm run infra:up -> docker compose ps shows mysql, redis, localstack all "healthy".
-- You can connect: mysql client to 3306,
-  redis-cli ping WITHOUT password -> NOAUTH error, redis-cli -a <password> ping -> PONG,
-  aws --endpoint-url=http://localhost:4566 sqs list-queues shows notif-push and notif-push-dlq.
-- npm run infra:down then infra:up -> MySQL data still there (volume works).
+- npm run start:api and npm run start:worker both print a JSON log line via the logger.
+- Removing DB_HOST from .env -> app exits with "Missing required env: DB_HOST".
+- grep -r "process.env" src/ returns nothing.
+- grep -r "console.log" src/ returns nothing.
 
 
-------------------------------------------------------------
-PHASE 1 - CONFIG + LOGGER + HTTP SERVER
-------------------------------------------------------------
-Goal: a running API server with clean config and logging.
+============================================================
+PHASE 2 - FASTIFY SERVER, /health, requestId, ERRORS, SHUTDOWN
+============================================================
+Goal: a running API server that is safe to stop and easy to debug.
 Requirements:
-- config/ folder: ONE place that reads env vars (PORT, ENV, DB, REDIS, SQS, FIREBASE).
-  No other file reads process.env directly.
-- Central logger (pino / Fastify logger). No console.log anywhere.
-- Every request gets a requestId (uuid). Every log line of that request carries it.
-- GET /health returns { status: "ok" }.
-- One global error handler: unknown errors -> 500 with { error, requestId }, logged.
-- Graceful shutdown: on SIGTERM stop accepting requests, close connections, then exit.
+- Fastify server started from src/api/index.js, port from config.
+- Fastify uses the SAME logger from Phase 1.
+- Every request gets a requestId (uuid): genReqId, returned in response header
+  x-request-id, present on every log line of that request.
+- GET /health -> 200 { status: "ok" } (no DB checks yet; deep health in Phase 25).
+  /health requests are not logged (noise).
+- One global error handler:
+    known validation error -> 400 { error, requestId }
+    anything else          -> 500 { error: "Internal Server Error", requestId }, full error logged
+    stack traces never sent to the client.
+- Graceful shutdown on SIGTERM / SIGINT: stop accepting requests, finish in-flight
+  requests, close connections, then exit 0. Second signal -> force exit.
 DONE WHEN:
-- npm run dev starts the server, GET /health returns 200.
-- A thrown error in a test route returns 500 and the log shows the requestId.
+- npm run dev -> curl localhost:<PORT>/health returns 200 and an x-request-id header.
+- A temporary route that throws -> 500 JSON with requestId; the log line has the same requestId.
+- Ctrl+C -> log "shutting down" then "closed", process exits cleanly.
 
 
-------------------------------------------------------------
-PHASE 2 - FOLDER STRUCTURE (LAYERS)
-------------------------------------------------------------
+============================================================
+PHASE 3 - LAYERS + CLASSES + CONTAINER (DEPENDENCY INJECTION)
+============================================================
 Goal: fix the structure now so every later feature fits in it.
-Requirements (same layering as tarot99):
-  config/                -> env config
-  src/routes/            -> URL + method + schema (validator) + preHandler (transformer) + controller
-  src/validators/        -> request schemas (JSON Schema objects: body / params / querystring)
-  src/transformers/      -> turn raw request (headers, params, body) into one clean input object
-  src/controllers/       -> take transformed input, call service, send response (no business logic)
+Folders (create them now; each phase fills its own folder):
+  config/                -> env config (Phase 1)
+  src/api/index.js       -> API entry (only starts server using the container)
+  src/workers/index.js   -> worker entry
+  src/routes/            -> URL + method + schema + preHandler (auth, transformer) + controller
+  src/validators/        -> request schemas (JSON Schema objects)
+  src/transformers/      -> raw request -> one clean input object
+  src/controllers/       -> take input, call service, send response (no business logic)
   src/services/          -> business logic
+  src/middlewares/       -> auth hooks (app API key, admin secret)
   src/data/models/       -> Sequelize models
   src/data/resources/    -> clients: mysql, redis, sqs, firebase
-  src/data/repositories/ -> Repository pattern: one class per table (only place using Sequelize)
+  src/data/repositories/ -> Repository pattern: one class per table
   src/pipeline/checks/   -> Chain of Responsibility: one class per pre-send check
   src/providers/         -> Strategy: one sender class per channel + registry (Factory)
-  src/providers/adapters/-> Adapter: one per vendor (FCM, SMS vendor, email vendor)
-  src/workers/           -> SQS consumers (BaseChannelWorker = Template Method), outbox relay
+  src/providers/adapters/-> Adapter: one per vendor
   src/events/            -> Observer: event bus + listeners
-  src/utils/             -> small shared helpers (logger, redisKey, time, retryPolicy)
-  server.js              -> API entry
-  worker.js              -> worker entry
-Request flow (same as tarot99 POST /devices):
-  route -> validator (Fastify schema) -> transformer (preHandler) -> controller -> service
-        -> repository -> Sequelize model -> MySQL
-VALIDATOR:
-- Use Fastify's built-in JSON Schema validation (it uses AJV inside, no extra library):
-  route option  schema: { body, params, querystring }.
-- Every schema: types, required fields, enums (channel, platform), min/max,
-  additionalProperties: false (unknown fields rejected).
-- Invalid request -> 400 with a clear message, before any controller code runs.
-- Schemas live ONLY in src/validators/ (one file per domain: device, notification,
-  template, preference), never written inline in routes.
-  (tarot99: src/validators/v1.0/schema.js:693-700 createDevice, used at
-   src/routes/v1.0/index.js:291-296)
-TRANSFORMER:
-- Runs as preHandler, builds one input object for the controller
-  (e.g. userId from params/header + fields from body), so controllers never read
-  request.headers / request.body directly.
-CLASS-BASED (every layer, same as tarot99):
-- Each layer is classes, ONE CLASS PER DOMAIN (not one giant class per layer):
-    DeviceController, NotificationController, TemplateController, PreferenceController
-    DeviceTransformer, NotificationTransformer, ...
-    DeviceService, NotificationService, TemplateService, PreferenceService
-    DeviceRepository, NotificationRepository, ...
-  (tarot99 puts everything in one class per layer, e.g. class Services at
+  src/utils/             -> small shared helpers (logger, redisKey, crypto, retryPolicy)
+  src/container.js       -> creates every instance once and connects them
+CLASS-BASED (every layer, same idea as tarot99 but split by domain):
+- ONE CLASS PER DOMAIN, not one giant class per layer:
+    HealthController, AppController, DeviceController, DeviceService, DeviceRepository, ...
+  (tarot99 has one huge class per layer, e.g. class Services at
    src/services/v1.0/index.js:134 - thousands of lines. We split by domain.)
-- Dependencies are passed in through the constructor (dependency injection):
+- Dependencies come through the constructor:
     new DeviceService({ deviceRepository, logger })
     new DeviceController({ deviceService })
-  Classes never import other classes' instances directly -> easy to test with fakes.
-- ONE wiring file (src/container.js) creates every instance once and connects them.
-  server.js and worker.js only use the container.
-- Controller/transformer methods that Fastify calls must keep the right `this`
-  (bind them, or define them as arrow-function class fields).
+  A class never imports another class's instance directly -> easy to test with fakes.
+- src/container.js is the ONLY file that uses `new` for controllers/services/repositories.
+- Controller methods that Fastify calls must keep the right `this`
+  (arrow-function class fields, or bind in the constructor).
 Rules:
 - One file = one class = one job.
 - A layer only calls the layer below it (route -> controller -> service -> repository).
-- Create the empty folders now; each phase fills its own folder.
 DONE WHEN:
-- /health is served through route -> HealthController (no logic in server.js).
-- A test route with a schema: missing required field -> 400, extra unknown field -> 400,
-  valid body -> controller receives the transformed input object.
-- src/container.js is the only file that uses `new` for services/controllers/repositories.
+- /health now goes route -> HealthController (no route logic inside src/api/index.js).
+- src/container.js is the only place with `new HealthController(...)`.
 
 
-------------------------------------------------------------
-PHASE 3 - DATABASE (MySQL + Sequelize)
-------------------------------------------------------------
-Goal: tables and models ready.
-Tables:
+============================================================
+PHASE 4 - VALIDATOR + TRANSFORMER FLOW
+============================================================
+Goal: bad input never reaches a controller; controllers never read raw requests.
+Request flow (same as tarot99 POST /devices, plus auth from Phase 8):
+  route -> validator (Fastify schema) -> auth (preHandler, Phase 8)
+        -> transformer (preHandler) -> controller -> service
+VALIDATOR:
+- Fastify's built-in JSON Schema validation (AJV inside, no extra library):
+  route option  schema: { body, params, querystring, headers }.
+- Every schema: types, required fields, enums, min/max, additionalProperties: false.
+- Schemas live ONLY in src/validators/ (one file per domain), never inline in routes.
+  (tarot99: src/validators/v1.0/schema.js:693-700, used at src/routes/v1.0/index.js:291-296)
+TRANSFORMER:
+- A class per domain; its method runs as preHandler and puts ONE input object on the
+  request (e.g. request.input = { appId, userId, ...body }). Controllers read only that.
+Build a temporary test route (remove it at the end of the phase):
+  POST /v1/echo body { name: string required, age: integer 1-120 }
+DONE WHEN:
+- Missing name -> 400; age "abc" -> 400; unknown field -> 400 (all with requestId).
+- Valid body -> controller receives the transformed input object and echoes it.
+- Controller code contains no "request.body" / "request.headers".
+
+
+============================================================
+PHASE 5 - MYSQL CONNECTION (SEQUELIZE)
+============================================================
+Goal: one healthy DB connection for the whole app.
+Requirements:
+- Libraries: sequelize + mysql2.
+- One Sequelize instance in src/data/resources/mysql.js, values only from config:
+  host, port (3307 locally), database, user, password, pool { max, min, idle, acquire }.
+- SQL query logging goes through the logger (only at debug level).
+- On boot: sequelize.authenticate(). Fails -> clear error log, process exits 1.
+- On shutdown (Phase 2 hook): sequelize.close().
+- Worker process uses the same resource file.
+DONE WHEN:
+- npm run dev logs "mysql connected".
+- docker compose stop mysql, then npm run dev -> clear error, exit 1 (no hanging process).
+- Ctrl+C -> log shows the DB connection closed.
+
+
+============================================================
+PHASE 6 - TABLES (SQL FILES) + SEQUELIZE MODELS
+============================================================
+Goal: all tables exist and have models. Every app-owned table has app_id.
+Tables (write them as SQL files in migrations/, numbered: 001_apps.sql, 002_..., ...):
+- apps                         (one row per app in our house)
+    id, app_key (slug, e.g. "tarot99", unique), name, api_key_hash, api_key_last4,
+    status (active|disabled), default_language,
+    rate_limit_per_sec, daily_cap_per_user, created_at, updated_at
+- app_channel_credentials      (each app's own vendor secrets)
+    id, app_id, channel (push|sms|whatsapp|email), provider (fcm|gupshup|karix|ses|...),
+    credentials_encrypted (TEXT), is_active, created_at, updated_at
+    UNIQUE (app_id, channel)
 - devices
-    id, user_id, platform (android|ios), fcm_token, app_version,
+    id, app_id, user_id, platform (android|ios), fcm_token, app_version,
     is_active (default true), logged_out (default false), last_seen_at, created_at, updated_at
-    UNIQUE (user_id, fcm_token)
+    UNIQUE (app_id, user_id, fcm_token), INDEX (app_id, user_id)
 - notifications
-    id, user_id, channel (push|sms|whatsapp|email), template_key, payload (JSON),
+    id, app_id, user_id, run_id (nullable, campaign run), channel, template_key,
+    payload (JSON: merged variables, data, deeplink),
     status (queued|processing|sent|failed|skipped), attempts, error_code,
-    provider_message_id, request_id, created_at, sent_at
-    INDEX (user_id, id), INDEX (status, id)
+    provider_message_id, request_id, created_at, updated_at, sent_at
+    INDEX (app_id, user_id, id), INDEX (status, id), UNIQUE (app_id, run_id, user_id)
+- campaign_runs                (one row per campaign run; chunks update it - Phase 24)
+    id, app_id, run_key, campaign_name, status (receiving|done), chunks_received,
+    queued_count, skipped_count, created_at, updated_at
+    UNIQUE (app_id, run_key)
 - templates
-    id, template_key, channel, language, title, body, is_active
-    UNIQUE (template_key, channel, language)
+    id, app_id, template_key, channel, language, title, body, is_active, created_at, updated_at
+    UNIQUE (app_id, template_key, channel, language)
 - user_preferences
-    user_id (PK), push_enabled, sms_enabled, whatsapp_enabled, email_enabled,
-    quiet_start, quiet_end, language
-- outbox   (Transactional Outbox, used in Phase 6/8)
-    id, notification_id, queue_name, message_body (JSON), status (pending|published),
+    app_id, user_id, push_enabled, sms_enabled, whatsapp_enabled, email_enabled,
+    quiet_start, quiet_end, language, created_at, updated_at
+    PRIMARY KEY (app_id, user_id)
+- outbox
+    id, app_id, notification_id, queue_name, message_body (JSON), status (pending|published),
     attempts, created_at, published_at
     INDEX (status, id)
 Requirements:
-- Libraries: sequelize + mysql2 (the MySQL driver Sequelize uses).
-- One Sequelize instance (with its connection pool: max/min/idle from config),
-  created once in src/data/resources/mysql.js. Credentials only from config/.
-- Sequelize models for all 5 tables (one file per model in src/data/models/):
-    exact table name, underscored: true (user_id in DB <-> userId in JS), timestamps,
-    unique + indexes declared in the model as in the table design above.
-- Tables are created by YOUR SQL / migration files, not by sequelize.sync() in prod.
-  (sync({ alter: true }) is allowed only locally while learning.)
-- REPOSITORY PATTERN: one class per table in src/data/repositories/
-    DeviceRepository, NotificationRepository, TemplateRepository,
-    PreferenceRepository, OutboxRepository
-  Methods named by intent: findActiveByUserId(), upsertDevice(), markSent(), ...
-  Services NEVER import Sequelize models directly - only repositories.
-  Repository methods accept an optional transaction (needed for outbox).
-- Server fails fast at boot if DB is not reachable.
+- A small script (npm run db:migrate) runs the SQL files in order, once each
+  (remember which ran, e.g. a schema_migrations table).
+- One model file per table in src/data/models/: exact tableName, underscored: true
+  (app_id in DB <-> appId in JS), timestamps, indexes same as the SQL.
+- No sequelize.sync() in app code.
 DONE WHEN:
-- Server boots, connects to MySQL, all 5 tables exist.
+- npm run db:migrate creates all 8 tables; running it again does nothing.
+- SHOW CREATE TABLE matches the design (unique keys + indexes present, app_id everywhere).
+- infra:down -> infra:up -> tables still there.
+
+
+============================================================
+PHASE 7 - REPOSITORIES
+============================================================
+Goal: all DB access behind one class per table (Repository pattern).
+Requirements:
+- src/data/repositories/: AppRepository, CredentialRepository, DeviceRepository,
+  NotificationRepository, TemplateRepository, PreferenceRepository, OutboxRepository,
+  CampaignRunRepository.
+  Created in src/container.js.
+- Methods named by intent, not by SQL:
+    findByApiKeyHash(), findActiveByUser(appId, userId), upsertDevice(), markSent(), ...
+  Add methods only when a phase needs them.
+- TENANT SAFETY: every method on an app-owned table takes appId and filters by it.
+  There is no method that reads devices/templates/notifications without appId.
+- Every write method accepts an optional { transaction } (needed for outbox in Phase 15).
+- Repositories return plain objects, not Sequelize instances.
+- List methods use CURSOR pagination (WHERE id > :cursor ORDER BY id LIMIT :n), never OFFSET.
+DONE WHEN:
 - grep shows Sequelize models are imported ONLY inside src/data/repositories/.
+- A small script inserts and reads one device through DeviceRepository using an appId.
 
 
-------------------------------------------------------------
-PHASE 4 - DEVICE REGISTRY API
-------------------------------------------------------------
-Goal: app can register its FCM token.
-APIs:
-- POST  /v1/devices        body { userId, platform, fcmToken, appVersion }
-- PATCH /v1/devices/:id    body { fcmToken?, appVersion?, loggedOut? }
-- GET   /v1/users/:userId/devices
-Rules:
-- Validate with schemas in src/validators/device.js (missing/invalid/unknown field -> 400):
-    platform enum [android, ios], fcmToken non-empty string, appVersion like "1.2.3".
-- DeviceTransformer -> DeviceController -> DeviceService -> DeviceRepository (all classes).
-- POST is an upsert on (userId, fcmToken):
-    exists     -> set is_active=true, logged_out=false, update app_version, last_seen_at
-    not exists -> create row
-- PATCH updates only fields that changed.
-- All DB work through DeviceRepository (service never touches the model).
-- Never log the full fcmToken (log only last 6 chars).
+============================================================
+PHASE 8 - APPS (TENANTS) + API KEY AUTH
+============================================================
+Goal: each app in our house registers once and authenticates every call.
+Admin APIs (only for our team; header x-admin-secret checked against config):
+- POST  /v1/admin/apps                 body { appKey, name, defaultLanguage }
+        -> creates the app, generates an API key, returns it ONCE: { appId, apiKey }
+- GET   /v1/admin/apps?cursor=&limit=  -> list (API key never returned, only last 4 chars)
+- PATCH /v1/admin/apps/:id             body { status?, rateLimitPerSec?, dailyCapPerUser? }
+- POST  /v1/admin/apps/:id/rotate-key  -> new API key returned once; old one stops working
+API key rules:
+- Random, long (e.g. 32 bytes, crypto.randomBytes), prefixed for readability ("nsk_...").
+- Stored ONLY as a hash (sha256) + last 4 chars. The plain key is never stored or logged.
+App authentication (src/middlewares/appAuth.js, preHandler on every /v1 app route):
+- Header x-api-key -> hash it -> AppRepository.findByApiKeyHash()
+    missing / unknown key -> 401
+    app status=disabled   -> 403
+    ok -> request.app = { appId, appKey, limits } and every log line of this request has appKey.
+- Transformers take appId from request.app, NEVER from the body or query
+  (an app cannot claim to be another app).
 DONE WHEN:
-- Calling POST twice with same userId+token leaves ONE row.
-- loggedOut=true via PATCH is saved.
+- Create "tarot99" and "crafto" apps; each gets a different key.
+- Call a test route with no key -> 401, wrong key -> 401, disabled app -> 403.
+- Rotate tarot99's key -> old key 401, new key works.
+- DB shows only hashes, never a plain key; logs never show a key.
+
+
+============================================================
+PHASE 9 - DEVICE API: REGISTER (UPSERT)
+============================================================
+Goal: an app can register its user's FCM token.
+API (app auth required):
+- POST /v1/devices   body { userId, platform, fcmToken, appVersion }
+Rules:
+- Schema in src/validators/device.js: userId (string or positive integer - decide once,
+  apps have different id types), platform enum [android, ios], fcmToken non-empty,
+  appVersion like "1.2.3". Unknown field -> 400.
+- Flow: appAuth -> DeviceTransformer (adds appId) -> DeviceController -> DeviceService
+        -> DeviceRepository.
+- Upsert on (appId, userId, fcmToken):
+    exists     -> is_active=true, logged_out=false, update app_version + last_seen_at
+    not exists -> create row
+- Response: 201 created / 200 updated, with the device id.
+- Never log the full fcmToken (only last 6 chars).
+DONE WHEN:
+- POST twice with the same userId + token -> ONE row, last_seen_at updated.
+- tarot99 and crafto register the same userId -> two separate rows (different app_id).
+- Bad platform -> 400.
 (tarot99 reference: src/services/v1.0/index.js:1765-1816 findOrCreateDevice)
 
 
-------------------------------------------------------------
-PHASE 5 - TEMPLATES + USER PREFERENCES API
-------------------------------------------------------------
-Goal: content and user choices stored, not hardcoded.
-APIs:
-- POST /v1/templates, GET /v1/templates?cursor=&limit=
-- PUT  /v1/users/:userId/preferences, GET /v1/users/:userId/preferences
+============================================================
+PHASE 10 - DEVICE API: UPDATE + LIST
+============================================================
+APIs (app auth required):
+- PATCH /v1/devices/:id          body { fcmToken?, appVersion?, loggedOut? } (at least one)
+- GET   /v1/users/:userId/devices?cursor=&limit=
 Rules:
-- Template body supports variables, e.g. "Hi {{name}}, your order {{orderId}} shipped".
-- Rendering: missing variable -> error, never send "{{name}}" to a user.
-- Language fallback: user language -> default language (config) -> skip.
-- All list APIs use CURSOR pagination (after last id), never OFFSET.
+- PATCH only on a device of the calling app; another app's device id -> 404 (not 403,
+  so apps cannot discover each other's ids).
+- PATCH updates only fields that changed.
+- loggedOut=true keeps the row (history) but it is no longer "active".
+- GET returns that app's devices for the user, cursor pagination; limit max from config.
+- fcmToken in responses masked (only last 6 chars).
 DONE WHEN:
-- A template can be created and rendered with variables in Hindi and English.
+- loggedOut=true via PATCH is saved; PATCH on missing id -> 404.
+- crafto PATCHing a tarot99 device id -> 404.
+- GET pages through every device exactly once.
+
+
+============================================================
+PHASE 11 - TEMPLATES API + RENDER
+============================================================
+Goal: each app's notification text stored in DB, not hardcoded.
+APIs (app auth required; templates belong to the calling app):
+- POST  /v1/templates   body { templateKey, channel, language, title, body }
+- GET   /v1/templates?cursor=&limit=
+- PATCH /v1/templates/:id  (title, body, isActive)
+Rules:
+- Body supports variables: "Hi {{name}}, your order {{orderId}} shipped".
+- TemplateService.render(template, variables):
+    missing variable -> error TEMPLATE_VARIABLE_MISSING (never send "{{name}}" to a user)
+    extra variables ignored.
+- Same (appId, templateKey, channel, language) twice -> 409.
+  Two different apps CAN both have "order_shipped".
+- Language fallback: user language -> app default_language -> skip.
+DONE WHEN:
+- tarot99 creates Hindi + English versions of one template; render both with variables.
+- crafto cannot see or edit tarot99's templates.
+- Render with a missing variable -> clear error.
 - Listing 1000 templates page by page returns every row exactly once.
 
 
-------------------------------------------------------------
-PHASE 6 - SEND API (NO SENDING YET)
-------------------------------------------------------------
-Goal: accept a notification request fast.
-API:
-- POST /v1/notifications
-  body { userIds: [..], channel, templateKey, variables, data/deeplink, priority? }
+============================================================
+PHASE 12 - USER PREFERENCES API
+============================================================
+APIs (app auth required):
+- PUT /v1/users/:userId/preferences   body { pushEnabled?, smsEnabled?, whatsappEnabled?,
+                                             emailEnabled?, quietStart?, quietEnd?, language? }
+- GET /v1/users/:userId/preferences
 Rules:
-- Validate -> run pre-send checks -> save -> return 202 { notificationIds }.
-- CHAIN OF RESPONSIBILITY (start it here, src/pipeline/):
-    every check is a small class with  check(ctx) -> { pass: true } | { pass: false, reason }
-    a Pipeline class runs the list in order and stops at the first fail.
-    First check now: UserOptOutCheck (channel disabled in preferences -> skipped, USER_OPTED_OUT)
-    Later phases ADD checks to the list; the send code never changes.
-- TRANSACTIONAL OUTBOX (start it here):
-    in ONE DB transaction: insert notifications row (status=queued) + insert outbox row
-    (status=pending, queue_name, message_body). Both saved or neither.
-    The API does NOT call SQS directly (Phase 8 relay does).
-- The API never talks to FCM/SMS providers.
-- Max userIds per request from config (e.g. 1000). More -> 400.
-- GET /v1/notifications/:id returns status.
-- GET /v1/users/:userId/notifications?cursor= returns history.
+- Stored per (appId, userId): opting out of tarot99 does not opt out of crafto.
+- No row yet -> GET returns defaults (all channels enabled, app default_language).
+- PUT creates or updates (upsert).
+- quietStart / quietEnd as "HH:MM" (24h), both or neither.
 DONE WHEN:
-- POST returns 202 in well under 100 ms; notifications row (queued) + outbox row (pending)
-  exist for every user.
-- Opted-out user -> row with status=skipped, error_code=USER_OPTED_OUT, no outbox row.
-- Forcing an error after the first insert -> NEITHER row exists (transaction rolled back).
+- GET for a new user returns defaults; PUT then GET returns saved values.
+- Same userId opted out in tarot99 is still enabled in crafto.
+- quietStart without quietEnd -> 400.
 
 
-------------------------------------------------------------
-PHASE 7 - REDIS
-------------------------------------------------------------
-Goal: Redis connected and used for safety + speed.
+============================================================
+PHASE 13 - REDIS CONNECTION + KEY HELPER
+============================================================
+Goal: Redis connected with AUTH, keys never hand-written, keys separated per app.
 Requirements:
 - config/redis.js only READS env (same as tarot99 config/mainRedis.js):
     REDIS_HOST, REDIS_PORT, REDIS_PASSWORD, REDIS_TLS (true/false), REDIS_CLUSTER (true/false)
   (no REDIS_DB: cluster supports only DB 0; env separation is done by key prefix)
 - src/data/resources/redis.js only CREATES the client, connected once (ioredis):
-    REDIS_CLUSTER=false -> new Redis({ host, port, password })          (local / docker)
-    REDIS_CLUSTER=true  -> new Redis.Cluster([{ host, port }], { redisOptions: { password, tls } })  (prod)
+    REDIS_CLUSTER=false -> new Redis({ host, port, password })                      (local)
+    REDIS_CLUSTER=true  -> new Redis.Cluster([{ host, port }], { redisOptions: { password, tls } })
   Decide by the config flag, NOT by checking host === 'localhost'
   (tarot99 checks the host name, which breaks when host = "redis" inside docker).
-- Password is ALWAYS sent (AUTH). Never logged, never hardcoded, only in .env.
-- Log 'ready' and 'error' events through the central logger
-  (tarot99: src/data/resources/mainRedis.js:29-31).
-- If Redis rejects the password (NOAUTH / WRONGPASS) -> clear error log, server fails at boot.
-- ONE helper builds every key:  notifsvc:<env>:<rest>   (no hand-written keys).
-- Idempotency key on the send API:
-    client sends header Idempotency-Key -> SET key NX EX 24h
-    same key again -> return the SAME response, create nothing new.
-- Frequency cap: max N notifications per user per channel per day (N from config).
-    Built as a new chain check: FrequencyCapCheck -> added to the pipeline list.
-    Over the cap -> status skipped, error_code FREQUENCY_CAP.
-    Adding it must NOT change the Phase 6 send code, only the list.
-- Cache: user devices and templates (short TTL), cleared when they are updated.
+- Password always sent (AUTH); never logged, never hardcoded.
+- Log 'ready' and 'error' events (tarot99: src/data/resources/mainRedis.js:29-31).
+- Wrong password (NOAUTH / WRONGPASS) -> clear error, process exits at boot.
+- Closed on graceful shutdown.
+- src/utils/redisKey.js builds every key:
+    app-scoped : redisKey(appKey, 'cap', userId) -> "notifsvc:<env>:<appKey>:cap:<userId>"
+    global     : redisKey.global('lock', name)  -> "notifsvc:<env>:global:lock:<name>"
 DONE WHEN:
-- Server boots and logs "redis ready" using the password from .env.
+- npm run dev logs "redis ready".
 - Wrong REDIS_PASSWORD in .env -> server refuses to start with a clear error.
-- Same request sent twice with the same Idempotency-Key creates rows only once.
-- (N+1)th notification of the day for a user is skipped.
+- grep finds no Redis key string written by hand outside redisKey.js.
 
 
-------------------------------------------------------------
-PHASE 8 - SQS PRODUCER
-------------------------------------------------------------
-Goal: outbox rows reach SQS reliably (Transactional Outbox relay).
+============================================================
+PHASE 14 - PRE-SEND PIPELINE (CHAIN OF RESPONSIBILITY) + OPT-OUT CHECK
+============================================================
+Goal: every "should we send?" rule is a small class in a list.
 Requirements:
-- One SQS queue per channel: notif-push, notif-sms, ... each with a DLQ (LocalStack locally).
-- Outbox relay (src/workers/outboxRelay.js), runs as its own loop/process:
-    read outbox rows status=pending in batches (cursor by id) ->
-    SendMessageBatch (max 10 per call) ->
-    success -> mark published (published_at) | failure -> attempts+1, stays pending, logged
-- Message body: { notificationId, userId, channel, attempt: 1, requestId }
-- Two relays running at once must not publish the same row twice
-  (Redis lock per batch, or SELECT ... FOR UPDATE SKIP LOCKED).
-- A published message may still arrive twice (SQS is at-least-once) - worker handles it
-  in Phase 10, so duplicates here are safe.
+- Each check is a class in src/pipeline/checks/ with
+    async check(ctx) -> { pass: true } | { pass: false, reason, delayUntil? }
+  ctx = { appId, appKey, userId, channel, priority, preferences, appLimits, ... }
+- src/pipeline/Pipeline.js runs checks in order and stops at the first fail.
+- The list of checks is set in src/container.js (order matters).
+- First check: UserOptOutCheck -> channel disabled in that app's preferences
+  -> { pass: false, reason: 'USER_OPTED_OUT' }
+- Later phases ADD checks to the list; Pipeline code never changes.
 DONE WHEN:
-- POST /v1/notifications -> outbox row becomes published -> message visible in the queue.
-- Stop LocalStack, send notifications, start LocalStack -> every message still arrives
-  (nothing lost, because rows waited in outbox).
+- Script: opted-out user -> USER_OPTED_OUT; normal user -> pass.
+- Adding a dummy check = new file + one line in container.js, nothing else changed.
 
 
-------------------------------------------------------------
-PHASE 9 - PROVIDERS (CHANNEL SENDERS)
-------------------------------------------------------------
-Goal: one class per channel, same interface.
+============================================================
+PHASE 15 - SEND API + TRANSACTIONAL OUTBOX
+============================================================
+Goal: accept a notification request fast and never lose it.
+APIs (app auth required):
+- POST /v1/notifications
+  body = REQUEST SHAPE from the top of this file
+         { templateKey, commonVariables, users: [{ userId, variables? }], channel,
+           data?, deeplink?, priority? }
+- GET  /v1/notifications/:id                          (only the calling app's notification)
+- GET  /v1/users/:userId/notifications?cursor=&limit=
+Rules:
+- Limits from config: max users per request (e.g. 1000) AND max body size (e.g. 1 MB).
+  Over either -> 400 / 413.
+- Same userId twice in one request -> counted once.
+- App has no active credentials for this channel -> 422 CHANNEL_NOT_CONFIGURED.
+- templateKey not found for this app -> 422 TEMPLATE_NOT_FOUND (whole request).
+- Variables: final = { ...commonVariables, ...user.variables } (user value wins).
+  Checked against the template NOW: a variable missing for one user -> that user is
+  skipped with TEMPLATE_VARIABLE_MISSING; the other users still go.
+  The merged variables are saved in notifications.payload; the worker renders at send time.
+- For each user: run the Phase 14 pipeline.
+    fail -> notifications row status=skipped, error_code=<reason>, NO outbox row
+    pass -> in ONE DB transaction:
+              notifications row (app_id, status=queued, request_id) + outbox row
+              (status=pending, queue_name=notif-<channel>, message_body)
+            both saved or neither.
+- The API never calls SQS or FCM (relay in Phase 17, worker in Phase 20).
+- Response 202 { notificationIds, skipped: [{ userId, reason }] }.
+DONE WHEN:
+- POST returns 202 quickly; queued row + pending outbox row exist for every allowed user.
+- Opted-out user -> skipped row with USER_OPTED_OUT and no outbox row.
+- One user missing {{name}} -> only that user skipped (TEMPLATE_VARIABLE_MISSING).
+- Forcing an error after the first insert -> NEITHER row exists (rollback works).
+- crafto GET on a tarot99 notification id -> 404.
+
+
+============================================================
+PHASE 16 - IDEMPOTENCY + FREQUENCY CAP + CACHE
+============================================================
 Requirements:
-- STRATEGY: every provider has the same method
-    send(job) -> { success, providerMessageId, errorCode, retryable }
-  PushProvider, SmsProvider, WhatsappProvider, EmailProvider (non-push can be stubs that log).
+- Idempotency-Key header on POST /v1/notifications (scoped per app):
+    first time -> SET redisKey(appKey, 'idem', key) NX EX 24h, store the response
+    same key again -> return the SAME response, create nothing new
+- FrequencyCapCheck (new chain check, added to the list only):
+    max N per user per channel per day, N = that app's daily_cap_per_user
+    (fallback: config default). Counter in Redis, expires at end of day.
+    Over the cap -> reason FREQUENCY_CAP.
+- Cache in Redis (short TTL from config): app lookup by API-key hash, user devices,
+  templates, preferences. Cleared when they are updated through the APIs.
+  Disabling an app or rotating its key must take effect within the cache TTL (or clear it).
+DONE WHEN:
+- Same request twice with the same Idempotency-Key -> rows created once, same response.
+- Same Idempotency-Key used by tarot99 and crafto -> treated as two different requests.
+- (N+1)th notification of the day for a user is skipped with FREQUENCY_CAP.
+- Disabling an app -> its next requests get 403 (after cache clear / TTL).
+
+
+============================================================
+PHASE 17 - SQS OUTBOX RELAY
+============================================================
+Goal: outbox rows reach SQS reliably.
+Requirements:
+- @aws-sdk/client-sqs client in src/data/resources/sqs.js (endpoint from config ->
+  LocalStack locally, real AWS in prod). Queue URLs from config.
+- Queues are per CHANNEL and shared by all apps (notif-push, notif-sms, ...).
+  appId travels inside the message; fairness between apps is handled in Phase 22.
+- Outbox relay (src/workers/outboxRelay.js), runs as its own loop:
+    read pending rows in batches (cursor by id) -> SendMessageBatch (max 10 per call)
+    success -> status=published, published_at | failure -> attempts+1, stays pending, logged
+    nothing pending -> sleep (interval from config), then check again
+- Message body: { appId, notificationId, userId, channel, attempt: 1, requestId }
+- Two relays at once must not publish the same row twice
+  (SELECT ... FOR UPDATE SKIP LOCKED, or a Redis lock per batch).
+- SQS is at-least-once: a message may still arrive twice; the worker handles it (Phase 21).
+- Graceful shutdown: finish the current batch, then stop.
+DONE WHEN:
+- POST /v1/notifications -> outbox row becomes published -> message visible in notif-push.
+- docker compose stop localstack, send notifications, start it again -> every message
+  still arrives (rows waited in outbox).
+
+
+============================================================
+PHASE 18 - PER-APP CREDENTIALS + FIREBASE + FCM ADAPTER + MESSAGE BUILDER
+============================================================
+Goal: each app sends through ITS OWN Firebase project; one real push reaches your phone.
+Credentials:
+- Admin API: PUT /v1/admin/apps/:id/credentials/:channel
+    body { provider, credentials }   (for push: the app's Firebase service-account JSON)
+- Stored ENCRYPTED in app_channel_credentials.credentials_encrypted:
+    AES-256-GCM via node:crypto (src/utils/crypto.js), key = CREDENTIALS_MASTER_KEY from
+    config (env only, never in DB or git). Decrypted only in memory when needed.
+- Credentials are never returned by any API and never logged.
+Firebase:
+- firebase-admin: one named Firebase app PER TENANT (initializeApp(cred, appKey)),
+  created on first use and cached in memory; re-created when credentials change.
+  (tarot99 uses one named app 'Push' because it is one app; we have many.)
+- Get an FCM token from a test app/phone (or a small web page with Firebase Messaging).
+BUILDER (src/providers/MessageBuilder.js):
+- new MessageBuilder().title(..).body(..).image(..).deeplink(..).data(..).build()
+  build() validates (title + body required, data values are strings), returns a plain object.
+ADAPTER (src/providers/adapters/FcmAdapter.js):
+- our payload + tokens + tenant's firebase app -> sendEachForMulticast (max 500 tokens/call)
+- FCM response/error -> our shape { success, providerMessageId, errorCode, retryable }
+    UNREGISTERED / INVALID_ARGUMENT -> INVALID_TOKEN, retryable=false
+    network / 5xx / quota           -> retryable=true
+DONE WHEN:
+- Upload a Firebase JSON for "tarot99"; DB shows only encrypted text.
+- scripts/send-test-push.js --app tarot99 sends a push that appears on your phone.
+- A fake token returns errorCode INVALID_TOKEN, retryable=false.
+- Wrong CREDENTIALS_MASTER_KEY -> clear decrypt error, nothing sent.
+
+
+============================================================
+PHASE 19 - PROVIDERS (STRATEGY) + REGISTRY (FACTORY)
+============================================================
+Goal: one class per channel, all with the same send().
+Requirements:
+- STRATEGY: PushProvider, SmsProvider, WhatsappProvider, EmailProvider, all with
+    async send(job) -> { success, providerMessageId, errorCode, retryable }
+  job always contains appId -> provider loads THAT app's credentials.
+  PushProvider uses FcmAdapter + MessageBuilder. Others are stubs that log (for now).
+- PushProvider: INVALID_TOKEN for a token -> mark that device inactive via DeviceRepository.
 - FACTORY / REGISTRY (src/providers/index.js):
-    getProvider(channel) -> provider instance. Unknown channel -> clear error.
-    No if/else or switch on channel anywhere else in the code.
-- ADAPTER (src/providers/adapters/): one per vendor.
-    FcmAdapter: our payload -> FCM message; FCM response/error -> our errorCode + retryable.
-      UNREGISTERED / INVALID_ARGUMENT token -> errorCode INVALID_TOKEN, retryable=false
-      (provider then marks that device is_active=false via DeviceRepository)
-      network / 5xx / quota -> retryable=true
-    Changing vendor later = new adapter only; provider code untouched.
-- BUILDER (src/services/messageBuilder.js):
-    new MessageBuilder().title(..).body(..).image(..).deeplink(..).data(..).build()
-    build() validates (title + body required, data values are strings) and returns a
-    plain object. No half-built payload objects passed around.
-- PushProvider uses firebase-admin sendEachForMulticast (max 500 tokens per call).
+    getProvider(channel) -> provider instance; unknown channel -> clear error.
+- No if/else or switch on channel anywhere else in the project.
 DONE WHEN:
-- A small script sends a real push to your own phone via getProvider('push').send(job).
-- A fake/invalid token comes back as INVALID_TOKEN and that device row becomes inactive.
+- getProvider('push').send(job for tarot99) delivers using tarot99's Firebase project.
+- Invalid token -> device row becomes is_active=false.
 - Adding a dummy "slack" channel = 1 provider class + 1 registry line, nothing else.
 
 
-------------------------------------------------------------
-PHASE 10 - WORKER (SQS CONSUMER) WITH CONCURRENCY
-------------------------------------------------------------
-Goal: separate process that sends notifications.
+============================================================
+PHASE 20 - WORKER: BASIC END-TO-END SEND
+============================================================
+Goal: the full flow works once, on the happy path.
 Requirements:
-- worker.js runs separately from server.js (npm run start:worker).
-- Long polling: ReceiveMessage with WaitTimeSeconds=20, MaxNumberOfMessages=10.
-- Process messages in parallel, limited by config WORKER_CONCURRENCY.
-- TEMPLATE METHOD: src/workers/BaseChannelWorker.js owns the fixed order of steps below.
-  Channel workers (PushWorker, SmsWorker...) override only what differs
-  (e.g. loadRecipients: device tokens vs phone number vs email). The order is never copied.
-- RETRY POLICY (src/utils/retryPolicy.js): one object with maxAttempts, baseDelay, maxDelay,
-  jitter. Worker asks retryPolicy.nextDelay(attempt). No delay numbers inside the worker.
-- For each message:
-    1. Redis lock  notifsvc:<env>:sending:<notificationId>  (SET NX EX) -> already taken = skip
-    2. Load notification row; if status is sent/skipped -> delete message, stop (no double send)
-    3. status=processing, attempts+1
-    4. Run the pre-send pipeline again (prefs may have changed since the API call)
-    5. Load recipients + template, render, MessageBuilder, getProvider(channel).send()
-    6. success  -> status=sent, sent_at, provider_message_id -> DELETE message
-       retryable failure -> do NOT delete; set visibility timeout = retryPolicy.nextDelay()
-       permanent failure -> status=failed, error_code -> DELETE message
-- After maxReceiveCount (e.g. 5) SQS moves the message to the DLQ automatically.
-- Logs per message: requestId, notificationId, userId, channel, attempt, durationMs, status.
+- src/workers/index.js starts the worker (separate process from the API).
+- Long polling: ReceiveMessage WaitTimeSeconds=20, MaxNumberOfMessages=10.
+- TEMPLATE METHOD: src/workers/BaseChannelWorker.js owns the fixed order of steps:
+    load app (skip if disabled) -> load notification -> run pipeline again
+    -> load recipients + template -> render -> build message
+    -> getProvider(channel).send() -> save result -> delete message
+  PushWorker overrides only what differs (loadRecipients = active device tokens).
+- success -> status=sent, sent_at, provider_message_id; then DeleteMessage.
+- Logs per message: requestId, appKey, notificationId, userId, channel, durationMs, status.
+DONE WHEN:
+- tarot99 POST /v1/notifications -> relay -> SQS -> worker -> push arrives on phone
+  -> row status=sent.
+
+
+============================================================
+PHASE 21 - WORKER: RELIABILITY (LOCK, RETRY, DLQ, CONCURRENCY)
+============================================================
+Goal: nothing sent twice, nothing lost, failures retried.
+Requirements:
+- Before sending: SET redisKey(appKey, 'sending', notificationId) NX EX -> taken = skip.
+- Row already sent/skipped/failed -> delete message, stop (duplicate SQS delivery).
+- status=processing, attempts+1 before calling the provider.
+- RETRY POLICY (src/utils/RetryPolicy.js): maxAttempts, baseDelay, maxDelay, jitter from
+  config. nextDelay(attempt) = exponential backoff + jitter. No delay numbers in the worker.
+    retryable failure -> do NOT delete; ChangeMessageVisibility = nextDelay(attempt)
+    permanent failure -> status=failed, error_code; delete message
+- After maxReceiveCount SQS moves the message to the DLQ (keep the number in one place:
+  the queue script and config must agree).
+- Concurrency: process messages in parallel, limited by WORKER_CONCURRENCY (config).
 - Graceful shutdown: stop polling, finish in-flight messages, then exit.
 DONE WHEN:
-- Full flow works: POST /v1/notifications -> push arrives on phone -> row status=sent.
-- Killing the worker mid-way and restarting sends nothing twice.
+- Kill the worker mid-send, restart -> nothing sent twice, nothing stuck.
+- Provider forced to fail (retryable) -> retries with growing delays, then lands in DLQ.
+- Permanent failure -> status=failed, message deleted, no retry.
 
 
-------------------------------------------------------------
-PHASE 11 - SCALING + RATE LIMITS
-------------------------------------------------------------
-Goal: safe to run many workers.
+============================================================
+PHASE 22 - SCALING: MANY WORKERS, PER-APP RATE LIMIT, QUIET HOURS
+============================================================
 Requirements:
-- Worker is stateless: nothing kept in memory between messages.
-- Run 3 worker processes at once -> no duplicate sends (Phase 10 lock + status check).
-- Provider rate limit in Redis (e.g. FCM X requests/sec shared by ALL workers).
-  Over limit -> wait / put back, never drop.
-- Quiet hours as a new chain check: QuietHoursCheck -> returns { pass: false, delayUntil }
-  inside quiet window -> delay until window ends (SQS DelaySeconds max 15 min, so re-queue
-  in steps), unless priority=high. Added to the pipeline list only.
-- CIRCUIT BREAKER (src/utils/circuitBreaker.js, state in Redis so ALL workers share it):
-    N failures in a row for a provider -> OPEN: don't call it, re-queue with delay
+- Worker is stateless: nothing kept in memory between messages (except cached clients).
+- Run 3 worker processes at once -> no duplicate sends (Phase 21 lock + status check).
+- PER-APP rate limit in Redis, shared by ALL workers: each app's rate_limit_per_sec.
+  Over limit -> re-queue that message with a short delay, never drop.
+  This is the fairness rule: crafto sending 1 lakh pushes must not block tarot99's
+  OTP-type pushes, because crafto is throttled to its own limit.
+- priority=high messages (e.g. transactional) skip quiet hours; normal campaigns don't.
+- QuietHoursCheck (new chain check, added to the list only):
+    inside the user's quiet window -> { pass: false, reason: 'QUIET_HOURS', delayUntil }
+    worker re-queues with delay (SQS DelaySeconds max 15 min, so re-queue in steps)
+- Concurrency, rate limits, caps, retries all from config / apps table - nothing hardcoded.
+DONE WHEN:
+- 10,000 notifications with 3 workers -> every row ends sent/failed/skipped, zero duplicates.
+- crafto sends 10,000 while tarot99 sends 10: tarot99's 10 are sent within seconds.
+- A user inside quiet hours gets the push only after the window ends.
+
+
+============================================================
+PHASE 23 - CIRCUIT BREAKER
+============================================================
+Goal: stop hammering a provider that is down.
+Requirements:
+- src/utils/CircuitBreaker.js, state in Redis so ALL workers share it,
+  one breaker per (app, provider) - tarot99's broken Firebase key must not stop crafto.
+    CLOSED    -> normal; N failures in a row -> OPEN
+    OPEN      -> do not call the provider; re-queue with delay
     after cool-down -> HALF-OPEN: let one request try
-    success -> CLOSED (normal) | failure -> OPEN again
-    Every state change is logged. N and cool-down from config.
-- Config only: concurrency, rate limits, caps, retries - nothing hardcoded.
+    success -> CLOSED | failure -> OPEN again
+- N and cool-down from config. Every state change is logged with appKey + provider.
+- Only retryable provider errors count as failures (INVALID_TOKEN does not).
 DONE WHEN:
-- 10,000 notifications with 3 workers: every row ends sent/failed/skipped, zero duplicates.
-- Fake provider failing every call -> circuit opens (logged), no more calls during cool-down,
-  closes again when provider recovers; no notification lost.
+- Fake provider failing every call for tarot99 -> tarot99's circuit opens (logged),
+  crafto keeps sending normally; tarot99 closes again on recovery; nothing lost.
 
 
-------------------------------------------------------------
-PHASE 12 - SCHEDULED + BULK NOTIFICATIONS (like tarot99 crons)
-------------------------------------------------------------
-Goal: send to a cohort on a schedule.
+============================================================
+PHASE 24 - CAMPAIGNS (SCHEDULED BULK, LIKE TAROT99 CRONS)
+============================================================
+Goal: an app sends to its own cohort; the APP picks the users and sends them in CHUNKS.
+How the app sends a run (decided: app does the chunking):
+  for each chunk of <= 1000 users:
+    POST /v1/campaigns/:name/run   (app auth)
+    header  Idempotency-Key: <runId>-chunk-<chunkNo>
+    body    { runId: "daily-2026-12-10", chunkNo: 7,
+              ...REQUEST SHAPE (templateKey, commonVariables, users[], channel, ...) }
+    <- 202 { runId, chunkNo, queued, skipped: [{ userId, reason }] }
 Requirements:
-- POST /v1/campaigns/:name/run (protected by x-worker-secret header) returns
-  { accepted: true } immediately and runs in the background.
-- FAN-OUT: 1 campaign run -> many per-user notification rows (+ outbox rows)
-  -> each worker job sends to all of that user's devices.
-  Cohort users are read with cursor pagination in chunks (e.g. 2000), saved chunk by chunk
-  through the same Phase 6 service (same pipeline + outbox, no second send path).
-- Per-day "done" key  notifsvc:<env>:campaign:<name>:<date>  -> second run same day = no-op.
-- Redis lock with TTL + heartbeat so two runs never overlap.
-- Kill switch per campaign in config.
-- Sweeper job: rows stuck in processing for > X minutes (worker died) -> re-queue.
-  (queued -> SQS loss is already handled by the outbox.)
+- Each chunk is SELF-CONTAINED (templateKey + commonVariables + its users), so any chunk
+  can be retried alone; the server never needs an earlier call.
+- campaign_runs table (add in Phase 6): app_id, run_key (= runId), campaign_name, status,
+  chunks_received, queued_count, skipped_count, created_at, updated_at;
+  UNIQUE (app_id, run_key). First chunk creates the run row, later chunks update counters.
+- notifications.run_id (nullable) + UNIQUE (app_id, run_id, user_id):
+  the same user in two chunks of the same run gets ONE notification.
+- Same chunk sent twice (same Idempotency-Key) -> same response, nothing created again.
+- Each chunk goes through the SAME Phase 15 service (same validation, pipeline, outbox -
+  no second send path). FAN-OUT: one run -> many per-user notifications -> each worker job
+  sends to all of that user's devices.
+- GET /v1/campaigns/runs/:runId -> { status, chunksReceived, queued, skipped, sent, failed }.
+- Kill switch per campaign (stored per app, not hardcoded): disabled -> 409, nothing saved.
+- Retrying failed chunks is the APP's job (resend with the same Idempotency-Key).
+- Sweeper: rows stuck in 'processing' longer than X minutes (worker died) -> re-queue.
 DONE WHEN:
-- Calling run twice on the same day sends once.
+- A run of 5,000 users sent as 5 chunks -> 5,000 notifications, run status shows the totals.
+- Resending chunk 3 -> no duplicates, same response as the first time.
+- A userId present in chunk 1 and chunk 2 of the same run -> one notification.
+- tarot99 and crafto can both have a campaign "daily" with runId "daily-2026-12-10"
+  without clashing (scoped by app).
 (tarot99 reference: src/utils/cronTriggers.js, src/utils/tarotInitiatedMessageUtils.js:1849-1975)
 
 
-------------------------------------------------------------
-PHASE 13 - OBSERVABILITY + HARDENING
-------------------------------------------------------------
+============================================================
+PHASE 25 - OBSERVABILITY: EVENTS, DEEP HEALTH, DLQ RE-DRIVE, TESTS
+============================================================
 Requirements:
-- requestId travels API -> outbox -> SQS message -> worker logs (one id per notification).
-- OBSERVER / EVENTS (src/events/): worker emits notification.sent / notification.failed /
-  notification.skipped. Listeners subscribe (metrics counter, analytics, webhook to caller).
-  The worker does not know who listens; a new listener = new file + subscribe, worker untouched.
-  A listener error must never fail the send.
-- Never log secrets, full tokens, or phone numbers.
-- GET /health checks DB + Redis + SQS reachability.
-- Counts per status per channel (sent / failed / skipped) available from DB.
-- DLQ handling: a script to inspect DLQ and re-drive messages.
-- Tests: unit tests for template render, cap check, provider error mapping;
-  one end-to-end test of the full flow.
-- Dockerize the app itself:
-    Dockerfile (node:20-alpine, npm ci --omit=dev, non-root user, no .env baked in)
-    .dockerignore (node_modules, .env, commands.log, .git)
-    SAME image runs both: api (node server.js) and worker (node worker.js)
-    add "api" and "worker" services to docker-compose.yml, depends_on infra being healthy
+- requestId + appKey travel API -> outbox -> SQS message -> worker logs.
+- OBSERVER (src/events/): worker emits notification.sent / notification.failed /
+  notification.skipped. Listeners subscribe:
+    metrics counter, analytics, and a per-app WEBHOOK (each app may register a callback
+    URL to get delivery status of its own notifications).
+  New listener = new file + subscribe; worker untouched. A listener error never fails a send.
+- GET /health/deep checks DB + Redis + SQS; any down -> 503 with which one.
+- Stats per app per channel per status (sent / failed / skipped): admin API.
+- DLQ: scripts/dlq.js to list messages (filter by app) and re-drive them.
+- Tests (node:test): API key auth, tenant isolation (app A cannot touch app B),
+  template render, frequency cap, retry delays, FCM error mapping, pipeline order,
+  credential encrypt/decrypt; one end-to-end test of the full flow.
+- Never log secrets, API keys, full tokens, credentials or phone numbers.
 DONE WHEN:
 - Given one notificationId you can find every log line for it across API and worker.
-- docker compose up -> api + worker + mysql + redis + localstack all run, full flow works,
-  and "docker compose up --scale worker=3" sends with zero duplicates.
+- npm test passes, including the tenant-isolation tests.
+- A message in the DLQ can be re-driven and then gets sent.
+
+
+============================================================
+PHASE 26 - DOCKERIZE THE APP
+============================================================
+Requirements:
+- Dockerfile: node:20-alpine, npm ci --omit=dev, non-root user, no .env baked in.
+- .dockerignore: node_modules, .env, commands.log, .git.
+- ONE image runs api (node src/api/index.js), worker (node src/workers/index.js) and
+  relay (node src/workers/outboxRelay.js) - only the command differs.
+- Add api, worker, relay services to docker-compose.yml, depends_on infra healthy.
+- Inside docker, hosts are service names (mysql, redis, localstack), not localhost.
+DONE WHEN:
+- docker compose up -> api + worker + relay + mysql + redis + localstack run, full flow works.
+- docker compose up --scale worker=3 -> zero duplicate sends.
+
+
+------------------------------------------------------------
+FUTURE WORK (not phases yet - after Phase 26)
+------------------------------------------------------------
+- File upload for bulk: app uploads one CSV/JSON to S3 (presigned URL), we chunk it
+  ourselves in the background, with a checkpoint to resume. Removes chunking from apps.
+- Saved audiences: POST /v1/audiences once, then only /add and /remove changes;
+  campaign runs with { audience: "paid_users" } and no list.
+- FCM topics: one call for an identical broadcast (no per-user text / caps / history).
+- Segments (OneSignal / CleverTap style): apps sync user attributes + events to us,
+  we compute "isPaid AND lastActive > 3 days" at send time. Most advanced option.
 
 
 ------------------------------------------------------------
 FINAL FLOW
 ------------------------------------------------------------
-App ---------> POST /v1/devices ------------> MySQL devices
-Caller/cron -> POST /v1/notifications -> validate -> pipeline (opt-out, cap, ...)
-            -> ONE transaction: notifications (queued) + outbox (pending) -> 202
-Outbox relay -> outbox pending -> SQS notif-<channel> -> outbox published
-Worker(s) ---> SQS long poll -> Redis lock -> pipeline again -> circuit breaker
-            -> getProvider(channel) -> adapter -> FCM/SMS/... -> MySQL status -> event
-            -> success: delete msg | retry: retryPolicy backoff | 5 fails: DLQ
+Our team ----> POST /v1/admin/apps --------> app row + API key (shown once)
+           --> PUT  /v1/admin/apps/:id/credentials/push -> encrypted Firebase JSON
+App (tarot99, crafto, ...) with x-api-key:
+  POST /v1/devices ------------------------> MySQL devices (app_id, user_id, token)
+  POST /v1/notifications -> auth -> validate -> transform -> pipeline (opt-out, cap, ...)
+     -> ONE transaction: notifications (queued) + outbox (pending) -> 202
+Outbox relay -> SQS notif-<channel> (shared, appId inside message) -> outbox published
+Worker(s) ---> SQS long poll -> Redis lock -> per-app rate limit -> pipeline again
+           -> circuit breaker (app, provider) -> getProvider(channel)
+           -> app's own credentials -> FCM/SMS/... -> MySQL status -> event -> app webhook
+           -> success: delete msg | retry: backoff | too many fails: DLQ
 
-TAROT99 vs THIS SERVICE
-- Same as tarot99 : device registry, separate sender, Redis day-key + lock, layering, logger,
-                    cron route returns {accepted:true}
-- Better          : SQS + DLQ instead of Redis-key handoff, notifications history table,
-                    provider classes, retries with backoff, rate limits, quiet hours,
-                    standard design patterns built in from Phase 2 (see top of file)
+TODAY vs AFTER THIS SERVICE
+- Today   : every app (tarot99, crafto, tiptop) has its own push code, its own Redis keys,
+            its own cron worker sending FCM. tarot99: backend writes Redis keys,
+            tarrot99-cron-worker sends FCM; no queue, no history, no retry.
+- After   : apps only call POST /v1/notifications. One service owns devices, templates,
+            preferences, queues, retries, DLQ, rate limits and delivery history for all apps.
+- Taken from tarot99: layering (route -> validator -> transformer -> controller -> service
+            -> data), logger, Redis day-key + lock for campaigns, cron route returns
+            {accepted:true}, device upsert logic.
